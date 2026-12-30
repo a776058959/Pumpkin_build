@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: '0 */2 * * *'   # 每 2 小时检查一次；只有上游有新提交时才真正构建
+    - cron: '0 0 * * *'   # 每天 UTC 00:00（北京时间 08:00）检查一次；只有上游有新提交时才真正构建
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true   # 强制使用 Node.js 24，消除弃用警告
@@ -23,7 +23,7 @@ jobs:
       sha: ${{ steps.cmp.outputs.sha }}
       short: ${{ steps.cmp.outputs.short }}
       changed: ${{ steps.cmp.outputs.changed }}
-      commits_base64: ${{ steps.cmp.outputs.commits_base64 }}
+      base: ${{ steps.cmp.outputs.base }}
     steps:
       - name: Checkout own repo (for the upstream lock file)
         uses: actions/checkout@v4
@@ -46,25 +46,16 @@ jobs:
           fi
           echo "sha=$SHA" >> $GITHUB_OUTPUT
           echo "short=${SHA:0:8}" >> $GITHUB_OUTPUT
+          echo "base=$LOCKED" >> $GITHUB_OUTPUT
           echo "上游当前 HEAD: $SHA"
           echo "上次构建的提交: ${LOCKED:-（无记录，将执行首次构建）}"
           if [ "$SHA" = "$LOCKED" ]; then
             echo "changed=false" >> $GITHUB_OUTPUT
-            echo "commits_base64=" >> $GITHUB_OUTPUT
             echo "✅ 上游没有新提交，跳过构建"
           else
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "🚀 上游有新提交，准备构建"
-            if [ -n "$LOCKED" ]; then
-              COMMITS=$(gh api "repos/Pumpkin-MC/Pumpkin/compare/$LOCKED...$SHA" \
-                --jq '.commits[] | "- \(.commit.message | split("\n")[0]) (\(.sha[0:7]))"' 2>/dev/null | head -60 || true)
-            else
-              COMMITS="（首次构建，无对比基线）"
-            fi
-            if [ -z "$COMMITS" ]; then COMMITS="（未能获取提交列表）"; fi
-            echo "📝 新增提交："
-            echo "$COMMITS"
-            echo "commits_base64=$(printf '%s' "$COMMITS" | base64 -w0)" >> $GITHUB_OUTPUT
+            echo "📝 提交列表将在发布阶段拉取并渲染（原文 + 中文翻译 + 链接）"
           fi
 
   # 编译（仅当上游有新提交时运行，代码直接来自上游仓库）
@@ -379,22 +370,6 @@ jobs:
       - name: Display structure of downloaded files
         run: ls -R artifacts
 
-      # 解码上游提交信息
-      - name: Decode upstream commits
-        id: decode_commits
-        run: |
-          ENCODED="${{ needs.check.outputs.commits_base64 }}"
-          if [ -n "$ENCODED" ]; then
-            DECODED=$(echo "$ENCODED" | base64 -d)
-            echo "📌 解码后的提交列表："
-            echo "$DECODED"
-            echo "commits<<EOF" >> $GITHUB_OUTPUT
-            echo "$DECODED" >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
-          else
-            echo "commits=" >> $GITHUB_OUTPUT
-          fi
-
       # 获取构建时间戳
       #
       # 这条流水线只发服务端二进制，所以 tag 里的时间不再需要跟任何 APK 的 versionCode 对齐
@@ -408,6 +383,26 @@ jobs:
           echo "utc_date=$UTC_DATE" >> $GITHUB_OUTPUT
           echo "utc_time=$UTC_TIME" >> $GITHUB_OUTPUT
           echo "beijing=$BEIJING_TIME" >> $GITHUB_OUTPUT
+
+      # 生成 Release 说明：英文原文 + 中文翻译 + 可点击的 PR / commit 链接
+      - name: Render release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ needs.check.outputs.base }}
+          HEAD: ${{ needs.check.outputs.sha }}
+          BUILD_TIME: ${{ steps.timestamp.outputs.beijing }}
+          UTC_DATE: ${{ steps.timestamp.outputs.utc_date }}
+        run: |
+          if [ -n "$BASE" ] && [ -n "$HEAD" ]; then
+            gh api "repos/Pumpkin-MC/Pumpkin/compare/$BASE...$HEAD" > compare.json || true
+          fi
+          node .github/scripts/render-release-notes.mjs \
+            --compare compare.json \
+            --head "$HEAD" \
+            --base "$BASE" \
+            --build-time "$BUILD_TIME" \
+            --utc-date "$UTC_DATE" \
+            --out notes.md
 
       # 准备 Release 文件
       - name: Prepare release files
@@ -431,27 +426,7 @@ jobs:
         with:
           tag: Custom-${{ steps.timestamp.outputs.utc_date }}-${{ steps.timestamp.outputs.utc_time }}
           name: Custom Build ${{ steps.timestamp.outputs.utc_date }}-${{ steps.timestamp.outputs.utc_time }}
-          body: |
-            自动构建，上游提交：${{ needs.check.outputs.sha }}
-            构建时间：${{ steps.timestamp.outputs.beijing }} UTC+8
-
-            ----------------------------------------
-            ${{ steps.decode_commits.outputs.commits }}
-            ----------------------------------------
-
-            下载链接（在 Release 附件中）：
-            - `pumpkin-linux-x86_64-${{ steps.timestamp.outputs.utc_date }}` – Linux x86_64 标准构建
-            - `pumpkin-linux-x86_64-legacy-${{ steps.timestamp.outputs.utc_date }}` – Linux x86_64 旧 CPU 优化
-            - `pumpkin-linux-aarch64-${{ steps.timestamp.outputs.utc_date }}` – Linux ARM64 构建
-            - `pumpkin-linux-loongarch64-${{ steps.timestamp.outputs.utc_date }}` – Linux LoongArch64 构建（实验性）
-            - `pumpkin-windows-x86_64-${{ steps.timestamp.outputs.utc_date }}.exe` – Windows x86_64 标准构建
-            - `pumpkin-windows-x86_64-legacy-${{ steps.timestamp.outputs.utc_date }}.exe` – Windows x86_64 旧 CPU 优化
-            - `pumpkin-windows-arm64-${{ steps.timestamp.outputs.utc_date }}.exe` – Windows ARM64 构建（实验性）
-            - `pumpkin-android-arm64-${{ steps.timestamp.outputs.utc_date }}` – Android ARM64 构建（aarch64-linux-android，Termux 可运行，实验性）
-
-            南瓜坞 App（APK）不在这条流水线里发布 —— 它由 `Build Pumpkin App (APK only)`
-            单独构建与发布。取 App 请用 App 内的「检查更新」，或去 Releases 页找最新的
-            那个带 `pumpkin-shell.apk` 的发布。
+          bodyFile: notes.md
           artifacts: "release_files/*"
           allowUpdates: false
           token: ${{ secrets.GITHUB_TOKEN }}
