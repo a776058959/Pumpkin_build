@@ -221,14 +221,15 @@ jobs:
           echo "linker = \"$LINKER_PATH\"" >> ~/.cargo/config.toml
 
       # 使用 Bash 运行 cargo 命令，确保环境变量 RUSTFLAGS 正确传递。
-      # 关闭上游 release profile 的 fat LTO（lto=true + codegen-units=1）：它会显著拉长编译、
-      # 推高内存峰值，近期多个平台都因此被 GitHub runner 以 shutdown signal / exit 143 中途回收。
+      # 上游 release profile 是 fat LTO（lto=true + codegen-units=1），会显著拉长编译、
+      # 推高内存峰值，导致 GitHub runner 在编译 pumpkin 时被回收（shutdown signal / exit 143）。
+      # 改用 Thin LTO：内存和编译时间远低于 fat LTO，同时仍保留跨 crate 优化、产物比无 LTO 小。
       - name: Build
         shell: bash
         working-directory: src
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --target ${{ matrix.target }} --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16'
+        run: cargo build --release --target ${{ matrix.target }} --config 'profile.release.lto="thin"' --config 'profile.release.codegen-units=16'
 
       # 上传构建产物
       - name: Upload artifact
@@ -297,10 +298,9 @@ jobs:
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -2
 
       # 交叉编译到 aarch64-linux-android（ring / lz4 等 C 依赖由 NDK clang 编译）。
-      # 关闭上游 release profile 的 fat LTO（lto=true + codegen-units=1）。此前 Android
-      # job 总在编译 pumpkin 主 crate 时被平台以 shutdown signal / exit 143 回收，
-      # 而其它平台相同源码能通过；关掉 fat LTO 可降低内存峰值并明显缩短编译。
-      # Android 是实验性产物，性能让位于稳定产出。
+      # 上游 release profile 是 fat LTO（lto=true + codegen-units=1），此前 Android job
+      # 总在编译 pumpkin 主 crate 时被平台以 shutdown signal / exit 143 回收。
+      # 改用 Thin LTO：比 fat LTO 省内存、可并行编译，同时比关闭 LTO 产物更小、优化更好。
       - name: Build for Android arm64
         shell: bash
         working-directory: src
@@ -317,7 +317,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$BIN/llvm-ar"
           cargo build --release --target aarch64-linux-android \
-            --config 'profile.release.lto=false' \
+            --config 'profile.release.lto="thin"' \
             --config 'profile.release.codegen-units=16' \
             --config "target.aarch64-linux-android.linker=\"$CC\""
 
