@@ -236,12 +236,15 @@ jobs:
           path: src/target/${{ matrix.target }}/release/pumpkin${{ runner.os == 'Windows' && '.exe' || '' }}
           retention-days: 3
 
-  # Android ARM64 构建（aarch64-linux-android，Termux 可运行），实验性允许失败。
+  # Android ARM64 构建（aarch64-linux-android，Termux 可运行）。
+  #
+  # 不能 continue-on-error：App 的版本列表只认带 pumpkin-android-arm64-* 的 Release，
+  # 这个 job 静默失败时整条流水线仍显示成功、却发出没有 Android 二进制的 Release，
+  # 手机端就会一直「检查不到服务端版本」。
   build-android:
     needs: check
     if: needs.check.outputs.changed == 'true' || github.event.inputs.force == 'true'
     runs-on: ubuntu-latest
-    continue-on-error: true
     env:
       ANDROID_API: "24"
 
@@ -291,7 +294,11 @@ jobs:
           echo "✅ 使用 NDK: $NDK"
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -2
 
-      # 交叉编译到 aarch64-linux-android（ring / lz4 等 C 依赖由 NDK clang 编译）
+      # 交叉编译到 aarch64-linux-android（ring / lz4 等 C 依赖由 NDK clang 编译）。
+      # 关闭上游 release profile 的 fat LTO（lto=true + codegen-units=1）。此前 Android
+      # job 总在编译 pumpkin 主 crate 时被平台以 shutdown signal / exit 143 回收，
+      # 而其它平台相同源码能通过；关掉 fat LTO 可降低内存峰值并明显缩短编译。
+      # Android 是实验性产物，性能让位于稳定产出。
       - name: Build for Android arm64
         shell: bash
         working-directory: src
@@ -308,6 +315,8 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$BIN/llvm-ar"
           cargo build --release --target aarch64-linux-android \
+            --config 'profile.release.lto=false' \
+            --config 'profile.release.codegen-units=16' \
             --config "target.aarch64-linux-android.linker=\"$CC\""
 
       # 静态校验产物
