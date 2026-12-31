@@ -220,13 +220,15 @@ jobs:
           echo "[target.${{ matrix.target }}]" >> ~/.cargo/config.toml
           echo "linker = \"$LINKER_PATH\"" >> ~/.cargo/config.toml
 
-      # 使用 Bash 运行 cargo 命令，确保环境变量 RUSTFLAGS 正确传递
+      # 使用 Bash 运行 cargo 命令，确保环境变量 RUSTFLAGS 正确传递。
+      # 关闭上游 release profile 的 fat LTO（lto=true + codegen-units=1）：它会显著拉长编译、
+      # 推高内存峰值，近期多个平台都因此被 GitHub runner 以 shutdown signal / exit 143 中途回收。
       - name: Build
         shell: bash
         working-directory: src
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }} --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16'
 
       # 上传构建产物
       - name: Upload artifact
