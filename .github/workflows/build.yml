@@ -65,6 +65,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.continue-on-error }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           # Linux x86_64 标准构建
@@ -220,16 +221,14 @@ jobs:
           echo "[target.${{ matrix.target }}]" >> ~/.cargo/config.toml
           echo "linker = \"$LINKER_PATH\"" >> ~/.cargo/config.toml
 
-      # 使用 Bash 运行 cargo 命令，确保环境变量 RUSTFLAGS 正确传递。
-      # 上游 release profile 是 fat LTO（lto=true + codegen-units=1），会显著拉长编译、
-      # 推高内存峰值，导致 GitHub runner 在编译 pumpkin 时被回收（shutdown signal / exit 143）。
-      # 改用 Thin LTO：内存和编译时间远低于 fat LTO，同时仍保留跨 crate 优化、产物比无 LTO 小。
-      - name: Build
+      # 默认优先使用上游的 Fat LTO（lto=true + codegen-units=1），产物最小。
+      # 若该平台 Fat 构建失败，build-thin-fallback 只会重建缺少产物的那个平台。
+      - name: Build (Fat LTO)
         shell: bash
         working-directory: src
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --target ${{ matrix.target }} --config 'profile.release.lto="thin"' --config 'profile.release.codegen-units=1'
+        run: cargo build --release --target ${{ matrix.target }} --config 'profile.release.lto=true' --config 'profile.release.codegen-units=1'
 
       # 上传构建产物
       - name: Upload artifact
@@ -298,10 +297,8 @@ jobs:
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -2
 
       # 交叉编译到 aarch64-linux-android（ring / lz4 等 C 依赖由 NDK clang 编译）。
-      # 上游 release profile 是 fat LTO（lto=true + codegen-units=1），此前 Android job
-      # 总在编译 pumpkin 主 crate 时被平台以 shutdown signal / exit 143 回收。
-      # 改用 Thin LTO：比 fat LTO 省内存、可并行编译，同时比关闭 LTO 产物更小、优化更好。
-      - name: Build for Android arm64
+      # 默认使用上游 Fat LTO；如果 Android Fat 失败，build-android-thin-fallback 单独用 Thin LTO 重建。
+      - name: Build for Android arm64 (Fat LTO)
         shell: bash
         working-directory: src
         run: |
@@ -317,7 +314,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$BIN/llvm-ar"
           cargo build --release --target aarch64-linux-android \
-            --config 'profile.release.lto="thin"' \
+            --config 'profile.release.lto=true' \
             --config 'profile.release.codegen-units=1' \
             --config "target.aarch64-linux-android.linker=\"$CC\""
 
@@ -358,10 +355,323 @@ jobs:
   #     - 或 Releases 页里最新的那个带 `pumpkin-shell.apk` 的发布
   # ──────────────────────────────────────────────────────────────────────────
 
+  # Fat LTO 失败时的按平台降级：只重建缺少产物的平台，其他成功平台的 Fat 产物保留。
+  build-thin-fallback:
+    needs: [check, build, build-android]
+    if: always() && needs.check.result == 'success' && (needs.check.outputs.changed == 'true' || github.event.inputs.force == 'true')
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.continue-on-error }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64 标准构建
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: linux-x86_64
+            rustflags: ""
+            linker: ""
+            pkgs: ""
+            continue-on-error: false
+
+          # Linux x86_64 旧 CPU 优化构建
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: linux-x86_64-legacy
+            rustflags: "-C target-cpu=core2"
+            linker: ""
+            pkgs: ""
+            continue-on-error: false
+
+          # Linux ARM64 构建（实验性，允许失败）
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            suffix: linux-aarch64
+            rustflags: ""
+            linker: "aarch64-linux-gnu-gcc"
+            pkgs: "gcc-aarch64-linux-gnu"
+            continue-on-error: true
+
+          # Linux LoongArch64 构建（实验性，允许失败）
+          - os: ubuntu-latest
+            target: loongarch64-unknown-linux-gnu
+            suffix: linux-loongarch64
+            rustflags: ""
+            linker: "loongarch64-unknown-linux-gnu-gcc"
+            pkgs: ""
+            continue-on-error: true
+
+          # Windows x86_64 标准构建（实验性，允许失败）
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: windows-x86_64
+            rustflags: ""
+            linker: ""
+            pkgs: ""
+            continue-on-error: true
+
+          # Windows x86_64 旧 CPU 优化构建（实验性，允许失败）
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: windows-x86_64-legacy
+            rustflags: "-C target-cpu=core2"
+            linker: ""
+            pkgs: ""
+            continue-on-error: true
+
+          # Windows ARM64 构建（实验性，允许失败）
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            suffix: windows-arm64
+            rustflags: ""
+            linker: ""
+            pkgs: ""
+            continue-on-error: true
+
+    steps:
+      - name: Check whether Fat LTO already produced this artifact
+        id: need
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SUFFIX='${{ matrix.suffix }}'
+          FOUND=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq "[.artifacts[] | select(.name | test(\"^pumpkin-server-${SUFFIX}-[0-9]{8}$\"))] | length" 2>/dev/null || echo 0)
+          if [ "${FOUND:-0}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Fat LTO 产物已存在，跳过该平台"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️ 缺少 Fat LTO 产物，改用 Thin LTO 构建该平台"
+          fi
+
+      # 只检出本仓库（上游源码在下一步单独拉，不再往本仓库同步）
+      - name: Checkout own repo
+        if: steps.need.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 按 check job 确定的提交，拉取上游源码到 src/ 目录
+      - name: Fetch upstream source at pinned commit
+        if: steps.need.outputs.skip != 'true'
+        shell: bash
+        run: |
+          git init -q src
+          cd src
+          git remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
+          git fetch -q --depth=1 origin "${{ needs.check.outputs.sha }}"
+          git checkout -q FETCH_HEAD
+          # 上游的 WIT 定义在子模块 pumpkin-plugin-wit 里，必须一并拉取
+          git submodule update --init --recursive --depth=1
+          echo "📦 上游提交: $(git log -1 --format='%h %s')"
+
+      # 设置日期（使用 Bash 以确保跨平台兼容）
+      - name: Set build date and time
+        if: steps.need.outputs.skip != 'true'
+        id: datetime
+        shell: bash
+        run: |
+          UTC_DATE=$(date -u +'%Y%m%d')
+          UTC_TIME=$(date -u +'%H%M')
+          BEIJING_TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')
+          echo "utc_date=$UTC_DATE" >> $GITHUB_OUTPUT
+          echo "utc_time=$UTC_TIME" >> $GITHUB_OUTPUT
+          echo "beijing=$BEIJING_TIME" >> $GITHUB_OUTPUT
+
+      # 安装交叉编译工具（仅 Linux 需要）
+      - name: Install cross compilation tools (Linux only)
+        if: steps.need.outputs.skip != 'true' && runner.os == 'Linux' && matrix.pkgs != ''
+        run: |
+          sudo apt update
+          sudo apt install -y ${{ matrix.pkgs }}
+
+      # 下载并解压 LoongArch 工具链（仅 Linux 需要）
+      - name: Download and extract LoongArch toolchain (Linux only)
+        if: steps.need.outputs.skip != 'true' && runner.os == 'Linux' && matrix.target == 'loongarch64-unknown-linux-gnu'
+        run: |
+          DOWNLOAD_URL="https://github.com/loongson/build-tools/releases/download/2025.08.08/x86_64-cross-tools-loongarch64-binutils_2.45-gcc_15.1.0-glibc_2.42.tar.xz"
+          FILENAME="loongarch64-toolchain.tar.xz"
+          TOOLCHAIN_DIR="/opt/loongarch64-toolchain"
+          echo "⬇️ 下载 LoongArch 工具链..."
+          wget -q --show-progress $DOWNLOAD_URL -O $FILENAME
+          echo "📦 解压工具链到 $TOOLCHAIN_DIR ..."
+          sudo mkdir -p $TOOLCHAIN_DIR
+          sudo tar -xf $FILENAME -C $TOOLCHAIN_DIR --strip-components=0
+          if [ -d "$TOOLCHAIN_DIR/bin" ]; then
+            BIN_DIR="$TOOLCHAIN_DIR/bin"
+          elif [ -d "$TOOLCHAIN_DIR/cross-tools/bin" ]; then
+            BIN_DIR="$TOOLCHAIN_DIR/cross-tools/bin"
+          else
+            echo "❌ 未找到 bin 目录"
+            exit 1
+          fi
+          echo "BIN_DIR=$BIN_DIR" >> $GITHUB_ENV
+          echo "$BIN_DIR" >> $GITHUB_PATH
+          echo "✅ LoongArch 工具链已安装，bin 目录为 $BIN_DIR"
+          ls -l $BIN_DIR | head -20
+          COMPILER_NAME="loongarch64-unknown-linux-gnu-gcc"
+          if [ -f "$BIN_DIR/$COMPILER_NAME" ]; then
+            $BIN_DIR/$COMPILER_NAME --version
+          else
+            echo "⚠️ 未找到编译器 $COMPILER_NAME"
+          fi
+
+      # 安装 Rust
+      - name: Install Rust
+        if: steps.need.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # 配置链接器（仅 Linux 需要）
+      - name: Configure linker (Linux only)
+        if: steps.need.outputs.skip != 'true' && runner.os == 'Linux' && matrix.linker != ''
+        run: |
+          mkdir -p ~/.cargo
+          if [ "${{ matrix.target }}" == "loongarch64-unknown-linux-gnu" ]; then
+            LINKER_PATH="$BIN_DIR/${{ matrix.linker }}"
+          else
+            LINKER_PATH="${{ matrix.linker }}"
+          fi
+          echo "[target.${{ matrix.target }}]" >> ~/.cargo/config.toml
+          echo "linker = \"$LINKER_PATH\"" >> ~/.cargo/config.toml
+
+      # 仅对缺失产物的平台使用 Thin LTO 兜底构建
+      - name: Build (Thin LTO fallback)
+        if: steps.need.outputs.skip != 'true'
+        shell: bash
+        working-directory: src
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --target ${{ matrix.target }} --config 'profile.release.lto="thin"' --config 'profile.release.codegen-units=1'
+
+      # 上传构建产物（与 Fat 产物同名，供 release 统一收集）
+      - name: Upload artifact
+        if: steps.need.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumpkin-server-${{ matrix.suffix }}-${{ steps.datetime.outputs.utc_date }}
+          path: src/target/${{ matrix.target }}/release/pumpkin${{ runner.os == 'Windows' && '.exe' || '' }}
+          retention-days: 3
+
+  # Android Fat LTO 失败时的单独降级：仅 Android 改用 Thin LTO。
+  build-android-thin-fallback:
+    needs: [check, build, build-android]
+    if: always() && needs.check.result == 'success' && (needs.check.outputs.changed == 'true' || github.event.inputs.force == 'true')
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_API: "24"
+
+    steps:
+      - name: Check whether Fat LTO already produced the Android artifact
+        id: need
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FOUND=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name | test("^pumpkin-server-android-arm64-[0-9]{8}$"))] | length' 2>/dev/null || echo 0)
+          if [ "${FOUND:-0}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Fat LTO Android 产物已存在，跳过降级"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️ 缺少 Android Fat LTO 产物，改用 Thin LTO 构建"
+          fi
+
+      - name: Checkout own repo
+        if: steps.need.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream source at pinned commit
+        if: steps.need.outputs.skip != 'true'
+        shell: bash
+        run: |
+          git init -q src
+          cd src
+          git remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
+          git fetch -q --depth=1 origin "${{ needs.check.outputs.sha }}"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth=1
+          echo "📦 上游提交: $(git log -1 --format='%h %s')"
+
+      - name: Set build date
+        if: steps.need.outputs.skip != 'true'
+        id: datetime
+        shell: bash
+        run: echo "utc_date=$(date -u +'%Y%m%d')" >> $GITHUB_OUTPUT
+
+      - name: Install Rust (Android target)
+        if: steps.need.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Locate Android NDK
+        if: steps.need.outputs.skip != 'true'
+        id: ndk
+        shell: bash
+        run: |
+          NDK=""
+          for d in "$ANDROID_NDK_LATEST_HOME" "$ANDROID_NDK_HOME" "$ANDROID_NDK_ROOT" /usr/local/android/sdk/ndk/*; do
+            if [ -n "$d" ] && [ -d "$d/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then NDK="$d"; break; fi
+          done
+          if [ -z "$NDK" ]; then echo "❌ 未找到 Android NDK"; exit 1; fi
+          echo "ndk=$NDK" >> $GITHUB_OUTPUT
+          echo "✅ 使用 NDK: $NDK"
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -2
+
+      - name: Build for Android arm64 (Thin LTO fallback)
+        if: steps.need.outputs.skip != 'true'
+        shell: bash
+        working-directory: src
+        run: |
+          NDK="${{ steps.ndk.outputs.ndk }}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          BIN="$TOOLCHAIN/bin"
+          API="$ANDROID_API"
+          CC="$BIN/aarch64-linux-android${API}-clang"
+          export CC_aarch64_linux_android="$CC"
+          export CXX_aarch64_linux_android="${CC}++"
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
+          export RANLIB_aarch64_linux_android="$BIN/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$BIN/llvm-ar"
+          cargo build --release --target aarch64-linux-android \
+            --config 'profile.release.lto="thin"' \
+            --config 'profile.release.codegen-units=1' \
+            --config "target.aarch64-linux-android.linker=\"$CC\""
+
+      - name: Verify Android binary
+        if: steps.need.outputs.skip != 'true'
+        shell: bash
+        run: |
+          NDK="${{ steps.ndk.outputs.ndk }}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          F=src/target/aarch64-linux-android/release/pumpkin
+          ls -lh "$F"
+          file "$F" || true
+          "$BIN/llvm-readelf" -h "$F" | head -12 || true
+          "$BIN/llvm-readelf" -d "$F" | grep -E "NEEDED|interpreter" || true
+
+      - name: Upload artifact
+        if: steps.need.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumpkin-server-android-arm64-${{ steps.datetime.outputs.utc_date }}
+          path: src/target/aarch64-linux-android/release/pumpkin
+          retention-days: 3
+
   # 统一发布 Release（仅当有更新时运行）
   release:
-    needs: [build, build-android, check]
-    if: needs.check.outputs.changed == 'true' || github.event.inputs.force == 'true'
+    needs: [build, build-android, build-thin-fallback, build-android-thin-fallback, check]
+    if: always() && needs.check.result == 'success' && (needs.check.outputs.changed == 'true' || github.event.inputs.force == 'true') && (needs.build.result == 'success' || needs.build-thin-fallback.result == 'success') && (needs.build-android.result == 'success' || needs.build-android-thin-fallback.result == 'success')
     runs-on: ubuntu-latest
     steps:
       # 取出仓库里的维护脚本
@@ -454,8 +764,8 @@ jobs:
   # 构建成功后，把「这次构建基于上游哪个提交」写进 .github/upstream-lock.txt。
   # 这就是下次定时检查判断「有没有变化」的唯一依据——不需要同步上游代码本身。
   record:
-    needs: [check, build]
-    if: needs.check.outputs.changed == 'true' && needs.build.result == 'success'
+    needs: [check, build, build-android, build-thin-fallback, build-android-thin-fallback, release]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.changed == 'true' && needs.release.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout own repo
